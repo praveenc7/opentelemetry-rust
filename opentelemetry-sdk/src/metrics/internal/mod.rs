@@ -9,6 +9,7 @@ use core::fmt;
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::{AtomicI64, AtomicU64};
 use std::cmp::min;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::mem::swap;
 use std::ops::{Add, AddAssign, DerefMut, Sub};
@@ -50,25 +51,61 @@ pub(crate) trait Aggregator {
 
     /// Return current value and reset this instance
     fn clone_and_reset(&self, init: &Self::InitConfig) -> Self;
+
+    /// Read values from self and accumulate into `target`. Self is not modified.
+    fn merge_to(&self, target: &Self);
 }
 
-/// The storage for sums.
+static THREAD_ID_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+static NUM_SHARDS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline(always)]
+fn num_shards() -> usize {
+    let n = NUM_SHARDS.load(Ordering::Relaxed);
+    if n != 0 { n } else { init_num_shards() }
+}
+
+#[cold]
+fn init_num_shards() -> usize {
+    let n = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(64);
+    NUM_SHARDS.store(n, Ordering::Relaxed);
+    n
+}
+
+/// Returns a shard index for the current thread that round-robins across all shards,
+/// so it's unlikely that two threads will write to the same shard.
+fn shard_index() -> usize {
+    thread_local! {
+        static THREAD_SHARD_ID: usize = THREAD_ID_COUNTER.fetch_add(1, Ordering::Relaxed) % num_shards();
+    }
+    THREAD_SHARD_ID.with(|id| *id)
+}
+
+/// The storage for metric aggregations, sharded to reduce lock contention.
 ///
 /// This structure is parametrized by an `Operation` that indicates how
 /// updates to the underlying value trackers should be performed.
+/// The internal HashMap is partitioned into `num_shards` independent shards,
+/// each protected by its own `RwLock`. Threads select a shard by thread ID,
+/// so concurrent measurements rarely contend on the same lock.
 pub(crate) struct ValueMap<A>
 where
     A: Aggregator,
 {
-    /// Trackers store the values associated with different attribute sets.
-    trackers: RwLock<HashMap<Vec<KeyValue>, Arc<A>>>,
+    /// Partition the trackers into many shards.
+    /// Different threads will write to different shards to minimize locking contention.
+    shards: Vec<RwLock<HashMap<Vec<KeyValue>, Arc<A>>>>,
 
-    /// Used ONLY by Delta collect. The data type must match the one used in
-    /// `trackers` to allow mem::swap. Wrapping the type in `OnceLock` to
-    /// avoid this allocation for Cumulative aggregation.
-    trackers_for_collect: OnceLock<RwLock<HashMap<Vec<KeyValue>, Arc<A>>>>,
+    /// Used ONLY by Delta collect. Each shard has a corresponding collect buffer
+    /// to allow mem::swap. Wrapping in `OnceLock` to avoid allocation for
+    /// Cumulative aggregation.
+    shards_for_collect: OnceLock<Vec<RwLock<HashMap<Vec<KeyValue>, Arc<A>>>>>,
 
-    /// Number of different attribute set stored in the `trackers` map.
+    /// Approximate number of different attribute sets stored across all shards.
     count: AtomicUsize,
     /// Indicates whether a value with no attributes has been stored.
     has_no_attribute_value: AtomicBool,
@@ -77,6 +114,8 @@ where
     /// Configuration for an Aggregator
     config: A::InitConfig,
     cardinality_limit: usize,
+    /// Worst case: each shard has unique attribute sets, so the total cardinality-limit is the sum of each shard's cardinality limit.
+    all_shards_cardinality_limit: usize,
 }
 
 impl<A> ValueMap<A>
@@ -84,31 +123,35 @@ where
     A: Aggregator,
 {
     fn new(config: A::InitConfig, cardinality_limit: usize) -> Self {
+        let n = num_shards();
+        let per_shard_capacity = 1 + min(DEFAULT_CARDINALITY_LIMIT, cardinality_limit);
         ValueMap {
-            trackers: RwLock::new(HashMap::with_capacity(
-                1 + min(DEFAULT_CARDINALITY_LIMIT, cardinality_limit),
-            )),
-            trackers_for_collect: OnceLock::new(),
+            shards: (0..n)
+                .map(|_| RwLock::new(HashMap::with_capacity(per_shard_capacity)))
+                .collect(),
+            shards_for_collect: OnceLock::new(),
             has_no_attribute_value: AtomicBool::new(false),
             no_attribute_tracker: A::create(&config),
             count: AtomicUsize::new(0),
             config,
             cardinality_limit,
+            all_shards_cardinality_limit: cardinality_limit.saturating_mul(n),
         }
     }
 
     #[inline]
-    fn trackers_for_collect(&self) -> &RwLock<HashMap<Vec<KeyValue>, Arc<A>>> {
-        self.trackers_for_collect.get_or_init(|| {
-            RwLock::new(HashMap::with_capacity(
-                1 + min(DEFAULT_CARDINALITY_LIMIT, self.cardinality_limit),
-            ))
+    fn shards_for_collect(&self) -> &Vec<RwLock<HashMap<Vec<KeyValue>, Arc<A>>>> {
+        self.shards_for_collect.get_or_init(|| {
+            let per_shard_capacity = 1 + min(DEFAULT_CARDINALITY_LIMIT, self.cardinality_limit);
+            (0..num_shards())
+                .map(|_| RwLock::new(HashMap::with_capacity(per_shard_capacity)))
+                .collect()
         })
     }
 
     /// Checks whether aggregator has hit cardinality limit for metric streams
     fn is_under_cardinality_limit(&self) -> bool {
-        self.count.load(Ordering::SeqCst) < self.cardinality_limit
+        self.count.load(Ordering::SeqCst) < self.all_shards_cardinality_limit
     }
 
     fn measure(&self, value: A::PreComputedValue, attributes: &[KeyValue]) {
@@ -118,7 +161,10 @@ where
             return;
         }
 
-        let Ok(trackers) = self.trackers.read() else {
+        let shard_idx = shard_index();
+        let shard = &self.shards[shard_idx];
+
+        let Ok(trackers) = shard.read() else {
             return;
         };
 
@@ -138,7 +184,7 @@ where
         // Give up the read lock before acquiring the write lock.
         drop(trackers);
 
-        let Ok(mut trackers) = self.trackers.write() else {
+        let Ok(mut trackers) = shard.write() else {
             return;
         };
 
@@ -169,6 +215,9 @@ where
     /// Iterate through all attribute sets and populate `DataPoints` in readonly mode.
     /// This is used for synchronous instruments (Counter, Histogram, etc.) in Cumulative temporality mode,
     /// where attribute sets persist across collection cycles and [`ValueMap`] is not cleared.
+    ///
+    /// Merges values from all shards: the same attribute set may exist in multiple
+    /// shards (reported by different threads), so we build a temporary merged map.
     pub(crate) fn collect_readonly<Res, MapFn>(&self, dest: &mut Vec<Res>, mut map_fn: MapFn)
     where
         MapFn: FnMut(Vec<KeyValue>, &A) -> Res,
@@ -178,15 +227,35 @@ where
             dest.push(map_fn(vec![], &self.no_attribute_tracker));
         }
 
-        let Ok(trackers) = self.trackers.read() else {
-            return;
-        };
+        // Build a merged map of sorted_attrs -> temporary A across all shards.
+        let mut merged: HashMap<Vec<KeyValue>, A> = HashMap::new();
 
-        let mut seen = HashSet::new();
-        for (attrs, tracker) in trackers.iter() {
-            if seen.insert(Arc::as_ptr(tracker)) {
-                dest.push(map_fn(attrs.clone(), tracker));
+        for shard in &self.shards {
+            let Ok(trackers) = shard.read() else {
+                continue;
+            };
+
+            let mut seen = HashSet::new();
+            for (attrs, tracker) in trackers.iter() {
+                if !seen.insert(Arc::as_ptr(tracker)) {
+                    continue; // skip dedup entries within shard
+                }
+                let sorted = sort_and_dedup(attrs);
+                match merged.entry(sorted) {
+                    Entry::Vacant(e) => {
+                        let temp = A::create(&self.config);
+                        tracker.merge_to(&temp);
+                        e.insert(temp);
+                    }
+                    Entry::Occupied(e) => {
+                        tracker.merge_to(e.get());
+                    }
+                }
             }
+        }
+
+        for (attrs, tracker) in &merged {
+            dest.push(map_fn(attrs.clone(), tracker));
         }
     }
 
@@ -209,23 +278,49 @@ where
             ));
         }
 
-        if let Ok(mut trackers_collect) = self.trackers_for_collect().write() {
-            if let Ok(mut trackers_current) = self.trackers.write() {
-                swap(trackers_collect.deref_mut(), trackers_current.deref_mut());
-                self.count.store(0, Ordering::SeqCst);
-            } else {
-                otel_warn!(name: "MeterProvider.InternalError", message = "Metric collection failed. Report this issue in OpenTelemetry repo.", details ="ValueMap trackers lock poisoned");
-                return;
-            }
+        let shards_for_collect = self.shards_for_collect();
 
+        // Phase 1: Swap each shard with its collect counterpart
+        for (shard, shard_collect) in self.shards.iter().zip(shards_for_collect.iter()) {
+            if let Ok(mut collect_guard) = shard_collect.write() {
+                if let Ok(mut current_guard) = shard.write() {
+                    swap(collect_guard.deref_mut(), current_guard.deref_mut());
+                } else {
+                    otel_warn!(name: "MeterProvider.InternalError", message = "Metric collection failed. Report this issue in OpenTelemetry repo.", details ="ValueMap shard lock poisoned");
+                }
+            } else {
+                otel_warn!(name: "MeterProvider.InternalError", message = "Metric collection failed. Report this issue in OpenTelemetry repo.", details ="ValueMap shard for collect lock poisoned");
+            }
+        }
+        self.count.store(0, Ordering::SeqCst);
+
+        // Phase 2: Drain all collect shards and merge by sorted attribute set
+        let mut merged: HashMap<Vec<KeyValue>, A> = HashMap::new();
+
+        for shard_collect in shards_for_collect.iter() {
+            let Ok(mut shard_guard) = shard_collect.write() else {
+                continue;
+            };
             let mut seen = HashSet::new();
-            for (attrs, tracker) in trackers_collect.drain() {
-                if seen.insert(Arc::as_ptr(&tracker)) {
-                    dest.push(map_fn(attrs, tracker.clone_and_reset(&self.config)));
+            for (attrs, tracker) in shard_guard.drain() {
+                if !seen.insert(Arc::as_ptr(&tracker)) {
+                    continue; // skip dedup entries within shard
+                }
+                let sorted = sort_and_dedup(&attrs);
+                let cloned = tracker.clone_and_reset(&self.config);
+                match merged.entry(sorted) {
+                    Entry::Vacant(e) => {
+                        e.insert(cloned);
+                    }
+                    Entry::Occupied(e) => {
+                        cloned.merge_to(e.get());
+                    }
                 }
             }
-        } else {
-            otel_warn!(name: "MeterProvider.InternalError", message = "Metric collection failed. Report this issue in OpenTelemetry repo.", details ="ValueMap trackers for collect lock poisoned");
+        }
+
+        for (attrs, tracker) in merged {
+            dest.push(map_fn(attrs, tracker));
         }
     }
 }
@@ -651,6 +746,6 @@ mod tests {
         // Should not panic
         let value_map = ValueMap::<Assign<i64>>::new((), usize::MAX);
         // Should not panic
-        let _ = value_map.trackers_for_collect();
+        let _ = value_map.shards_for_collect();
     }
 }
