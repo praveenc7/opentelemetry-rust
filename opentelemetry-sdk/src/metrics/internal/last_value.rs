@@ -43,6 +43,10 @@ where
     fn merge_to(&self, target: &Self) {
         target.value.store(self.value.get_value());
     }
+
+    fn is_order_dependent() -> bool {
+        true
+    }
 }
 
 /// Summarizes a set of measurements as the last one made.

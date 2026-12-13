@@ -2383,6 +2383,16 @@ mod tests {
         histogram_f64_multithreaded_aggregation_helper(Temporality::Delta);
         histogram_f64_multithreaded_aggregation_helper(Temporality::Cumulative);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn gauge_multithreaded() {
+        // Run this test with stdout enabled to see output.
+        // cargo test gauge_multithreaded --features=testing -- --nocapture
+
+        gauge_multithreaded_aggregation_helper(Temporality::Delta);
+        gauge_multithreaded_aggregation_helper(Temporality::Cumulative);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn synchronous_instruments_cumulative_with_gap_in_measurements() {
         // Run this test with stdout enabled to see output.
@@ -3379,6 +3389,45 @@ mod tests {
                 4 => assert_eq!(*count, 20), // For each of the 10 update threads, the recorded value 35.1 (recorded twice) falls under the bucket (25.0, 50.0].
                 _ => assert_eq!(*count, 0),
             }
+        }
+    }
+
+    fn gauge_multithreaded_aggregation_helper(temporality: Temporality) {
+        // Arrange
+        let mut test_context = TestContext::new(temporality);
+        let gauge = test_context.meter().i64_gauge("my_gauge").build();
+        let attributes = [KeyValue::new("key1", "value1")];
+        let record_on_new_thread = |value| {
+            thread::scope(|s| {
+                s.spawn(|| gauge.record(value, &attributes));
+            })
+        };
+        let mut export = || {
+            test_context.flush_metrics();
+            let MetricData::Gauge(gauge_data) =
+                test_context.get_aggregation::<i64>("my_gauge", None)
+            else {
+                unreachable!()
+            };
+            assert_eq!(gauge_data.data_points.len(), 1);
+            let value = gauge_data.data_points[0].value;
+            test_context.reset_metrics();
+            value
+        };
+
+        // Act and Assert
+        // A thread keeps its shard, and the 64 new threads below land on shards both
+        // below and above this thread's shard. Whichever thread records last, its value
+        // is exported, even when it is lower than the value before it.
+        for round in 0..32 {
+            let value = 1000 - round * 4;
+            record_on_new_thread(value);
+            gauge.record(value - 1, &attributes);
+            assert_eq!(export(), value - 1);
+
+            gauge.record(value - 2, &attributes);
+            record_on_new_thread(value - 3);
+            assert_eq!(export(), value - 3);
         }
     }
 

@@ -54,6 +54,13 @@ pub(crate) trait Aggregator {
 
     /// Read values from self and accumulate into `target`. Self is not modified.
     fn merge_to(&self, target: &Self);
+
+    /// Whether this aggregator's semantics require all updates for a given
+    /// attribute-set to hit the same tracker instance (e.g. last-value / gauge).
+    /// When true, ValueMap will use a single shard.
+    fn is_order_dependent() -> bool {
+        false
+    }
 }
 
 static THREAD_ID_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -92,11 +99,12 @@ fn shard_index() -> usize {
 /// The internal HashMap is partitioned into `num_shards` independent shards,
 /// each protected by its own `RwLock`. Threads select a shard by thread ID,
 /// so concurrent measurements rarely contend on the same lock.
+/// Order-dependent aggregators keep a single shard.
 pub(crate) struct ValueMap<A>
 where
     A: Aggregator,
 {
-    /// Partition the trackers into many shards.
+    /// Partition the trackers into many shards, or one for order-dependent aggregators.
     /// Different threads will write to different shards to minimize locking contention.
     shards: Vec<RwLock<HashMap<Vec<KeyValue>, Arc<A>>>>,
 
@@ -123,7 +131,11 @@ where
     A: Aggregator,
 {
     fn new(config: A::InitConfig, cardinality_limit: usize) -> Self {
-        let n = num_shards();
+        let n = if A::is_order_dependent() {
+            1
+        } else {
+            num_shards()
+        };
         let per_shard_capacity = 1 + min(DEFAULT_CARDINALITY_LIMIT, cardinality_limit);
         ValueMap {
             shards: (0..n)
@@ -143,7 +155,7 @@ where
     fn shards_for_collect(&self) -> &Vec<RwLock<HashMap<Vec<KeyValue>, Arc<A>>>> {
         self.shards_for_collect.get_or_init(|| {
             let per_shard_capacity = 1 + min(DEFAULT_CARDINALITY_LIMIT, self.cardinality_limit);
-            (0..num_shards())
+            (0..self.shards.len())
                 .map(|_| RwLock::new(HashMap::with_capacity(per_shard_capacity)))
                 .collect()
         })
@@ -161,8 +173,7 @@ where
             return;
         }
 
-        let shard_idx = shard_index();
-        let shard = &self.shards[shard_idx];
+        let shard = &self.shards[shard_index() % self.shards.len()];
 
         let Ok(trackers) = shard.read() else {
             return;
